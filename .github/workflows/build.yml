@@ -1,4 +1,4 @@
-name: Build NBK RealTimeSync Mod
+name:RealTimeSync X NBK
 
 on:
   push:
@@ -40,14 +40,17 @@ jobs:
       - name: Build Mod JAR
         run: |
           ARGS=""
-          if [ -n "${{ github.event.inputs.minecraft_version }}" ]; then
-            ARGS="$ARGS -Pminecraft_version=${{ github.event.inputs.minecraft_version }}"
+          MC_IN="$(echo "${{ github.event.inputs.minecraft_version }}" | tr -d '[:space:]')"
+          FB_IN="$(echo "${{ github.event.inputs.fabric_version }}" | tr -d '[:space:]')"
+          LD_IN="$(echo "${{ github.event.inputs.loader_version }}" | tr -d '[:space:]')"
+          if [ -n "$MC_IN" ]; then
+            ARGS="$ARGS -Pminecraft_version=$MC_IN"
           fi
-          if [ -n "${{ github.event.inputs.fabric_version }}" ]; then
-            ARGS="$ARGS -Pfabric_version=${{ github.event.inputs.fabric_version }}"
+          if [ -n "$FB_IN" ]; then
+            ARGS="$ARGS -Pfabric_version=$FB_IN"
           fi
-          if [ -n "${{ github.event.inputs.loader_version }}" ]; then
-            ARGS="$ARGS -Ploader_version=${{ github.event.inputs.loader_version }}"
+          if [ -n "$LD_IN" ]; then
+            ARGS="$ARGS -Ploader_version=$LD_IN"
           fi
           gradle build $ARGS --no-daemon
 
