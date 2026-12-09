@@ -251,7 +251,7 @@ public class TimeSyncController {
             sleepConfirmTicks.clear();
 
             if (ffTargetIsMorning && config.clearWeatherOnMorningSkip) {
-                VersionCompatBridge.clearWeather(server.overworld());
+                VersionCompatBridge.clearWeather(server);
             }
 
             // Enter OVERRIDE_HOLD for configured minutes (default 60 minutes)
@@ -380,7 +380,7 @@ public class TimeSyncController {
 
     public boolean isExcludedPlayer(ServerPlayer player) {
         if (player.isSpectator()) return true;
-        if (player.getTags().contains(config.ignoreTag)) return true;
+        if (VersionCompatBridge.hasTag(player, config.ignoreTag)) return true;
         return config.isIgnoredName(player.getScoreboardName());
     }
 
