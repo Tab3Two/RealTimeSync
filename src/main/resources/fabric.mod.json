@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "nbk_realtime_sync",
+  "version": "${version}",
+  "name": "NBK RealTime Sync",
+  "description": "Server-side real-time UTC+7 sky synchronization with two-way bed fast-forward (Day <-> Night), 60m override hold, 2m smooth resync, bot exclusion, and NBK_Core scoreboard bridge. No client mod required.",
+  "authors": [
+    "NBK Project"
+  ],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.nbk.realtimesync.NBKRealTimeSyncMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": ">=26.1",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
