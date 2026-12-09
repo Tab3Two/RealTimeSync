@@ -13,7 +13,7 @@ import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.clock.WorldClock;
-import net.minecraft.world.level.gamerules.GameRule;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.scores.Objective;
 import net.minecraft.world.scores.ScoreHolder;
@@ -22,30 +22,29 @@ import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collection;
 import java.util.Optional;
 import java.util.function.Predicate;
 
-/**
- * Cross-version compatibility bridge for Minecraft 26.1 / 26.2 / 26.3+ unobfuscated servers.
- * Uses cached reflection handles where Mojang APIs evolved between 26.x releases
- * (e.g., ClockManager#getTotalTicks in 26.2 vs ClockManager#getInstance().totalTicks() in 26.3+).
- */
 public final class VersionCompatBridge {
     private static boolean initialized = false;
 
     private static Holder<WorldClock> cachedOverworldClock;
     private static Object cachedClockManager;
-    private static Method clockGetTotalTicksMethod;     // 26.1 / 26.2: long getTotalTicks(Holder)
-    private static Method clockGetInstanceMethod;       // 26.3+: ClockInstance getInstance(Holder)
-    private static Method clockInstanceTotalTicksMethod; // 26.3+: long totalTicks() / getTotalTicks()
-    private static Method clockSetTotalTicksMethod;     // 26.1+: void setTotalTicks(Holder, long)
-    private static Method clockAddTicksMethod;          // 26.1+: void addTicks(Holder, int)
+    private static Method clockGetTotalTicksMethod;
+    private static Method clockGetInstanceMethod;
+    private static Method clockInstanceTotalTicksMethod;
+    private static Method clockSetTotalTicksMethod;
+    private static Method clockAddTicksMethod;
 
-    private static Method legacyGetDayTimeMethod;
-    private static Method legacySetDayTimeMethod;
+    private static Method serverSetWeatherMethod;
+    private static Method levelSetWeatherMethod;
 
-    private static Method playerSendOverlayMethod;      // 26.1+: sendOverlayMessage(Component)
-    private static Method playerDisplayClientMsgMethod; // fallback: displayClientMessage(Component, boolean)
+    private static Method entityGetTagsMethod;
+    private static Field entityTagsField;
+
+    private static Method playerSendOverlayMethod;
+    private static Method playerDisplayClientMsgMethod;
 
     private static Predicate<CommandSourceStack> adminCheckPredicate;
     private static Method legacySourceHasPermMethod;
@@ -63,7 +62,6 @@ public final class VersionCompatBridge {
 
         ServerLevel overworld = server.overworld();
 
-        // 1. Resolve Overworld Holder<WorldClock>
         try {
             Optional<Holder<WorldClock>> defClock = overworld.dimensionType().defaultClock();
             if (defClock.isPresent()) {
@@ -85,7 +83,6 @@ public final class VersionCompatBridge {
             }
         }
 
-        // 2. Resolve ServerClockManager & its methods (26.1 / 26.2 / 26.3+ compatible)
         try {
             Method cmGetter = findNoArgMethod(server.getClass(), "clockManager", "getClockManager");
             if (cmGetter != null) {
@@ -116,21 +113,23 @@ public final class VersionCompatBridge {
                     }
                 } catch (Throwable ignored) {}
             }
-            logger.info("[NBK RealTimeSync] Clock bridge ready (26.x ServerClockManager: getTotalTicks={}, getInstance={}, setTotalTicks={})",
-                    clockGetTotalTicksMethod != null, clockGetInstanceMethod != null, clockSetTotalTicksMethod != null);
         }
 
-        // Fallback ServerLevel dayTime methods (just in case)
-        legacyGetDayTimeMethod = findNoArgMethod(overworld.getClass(), "getDayTime");
-        legacySetDayTimeMethod = findMethod(overworld.getClass(), "setDayTime", long.class);
+        serverSetWeatherMethod = findMethod(server.getClass(), "setWeatherParameters", int.class, int.class, boolean.class, boolean.class);
+        levelSetWeatherMethod = findMethod(overworld.getClass(), "setWeatherParameters", int.class, int.class, boolean.class, boolean.class);
 
-        // 3. Player Actionbar Overlay methods
+        entityGetTagsMethod = findNoArgMethod(Entity.class, "getTags", "getCommandTags");
+        try {
+            entityTagsField = Entity.class.getDeclaredField("tags");
+            entityTagsField.setAccessible(true);
+        } catch (NoSuchFieldException ignored) {
+            entityTagsField = null;
+        }
+
         playerSendOverlayMethod = findMethod(ServerPlayer.class, "sendOverlayMessage", Component.class);
         playerDisplayClientMsgMethod = findMethod(ServerPlayer.class, "displayClientMessage", Component.class, boolean.class);
 
-        // 4. Command Admin Permission check (supports 1.21.11 / 26.1 / 26.2 / 26.3+ PermissionCheck & legacy int)
         initAdminPermissionCheck();
-
         initialized = true;
     }
 
@@ -161,7 +160,7 @@ public final class VersionCompatBridge {
 
     public static boolean isAdmin(CommandSourceStack source) {
         if (source == null) return false;
-        if (source.getEntity() == null) return true; // Console / RCON
+        if (source.getEntity() == null) return true;
         if (!initialized) {
             initAdminPermissionCheck();
         }
@@ -175,6 +174,26 @@ public final class VersionCompatBridge {
                 return Boolean.TRUE.equals(legacySourceHasPermMethod.invoke(source, 2));
             } catch (Throwable ignored) {}
         }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean hasTag(Entity entity, String tag) {
+        if (entity == null || tag == null || tag.isBlank()) return false;
+        try {
+            if (entityGetTagsMethod != null) {
+                Object raw = entityGetTagsMethod.invoke(entity);
+                if (raw instanceof Collection<?> col) {
+                    return col.contains(tag);
+                }
+            }
+            if (entityTagsField != null) {
+                Object raw = entityTagsField.get(entity);
+                if (raw instanceof Collection<?> col) {
+                    return col.contains(tag);
+                }
+            }
+        } catch (Throwable ignored) {}
         return false;
     }
 
@@ -200,27 +219,14 @@ public final class VersionCompatBridge {
                 }
             } catch (Throwable ignored) {}
         }
-        if (legacyGetDayTimeMethod != null) {
-            try {
-                Object res = legacyGetDayTimeMethod.invoke(overworld);
-                if (res instanceof Long l) return l;
-            } catch (Throwable ignored) {}
-        }
         return overworld.getGameTime();
     }
 
     public static void setOverworldTotalTicks(MinecraftServer server, long totalTicks) {
         long safeTicks = Math.max(0L, totalTicks);
-        ServerLevel overworld = server.overworld();
         if (cachedClockManager != null && cachedOverworldClock != null && clockSetTotalTicksMethod != null) {
             try {
                 clockSetTotalTicksMethod.invoke(cachedClockManager, cachedOverworldClock, safeTicks);
-                return;
-            } catch (Throwable ignored) {}
-        }
-        if (legacySetDayTimeMethod != null) {
-            try {
-                legacySetDayTimeMethod.invoke(overworld, safeTicks);
             } catch (Throwable ignored) {}
         }
     }
@@ -248,9 +254,22 @@ public final class VersionCompatBridge {
         } catch (Throwable ignored) {}
     }
 
-    public static void clearWeather(ServerLevel overworld) {
+    public static void clearWeather(MinecraftServer server) {
         try {
-            overworld.setWeatherParameters(12000, 0, false, false);
+            if (serverSetWeatherMethod == null) {
+                serverSetWeatherMethod = findMethod(server.getClass(), "setWeatherParameters", int.class, int.class, boolean.class, boolean.class);
+            }
+            if (serverSetWeatherMethod != null) {
+                serverSetWeatherMethod.invoke(server, 12000, 0, false, false);
+                return;
+            }
+            ServerLevel overworld = server.overworld();
+            if (levelSetWeatherMethod == null) {
+                levelSetWeatherMethod = findMethod(overworld.getClass(), "setWeatherParameters", int.class, int.class, boolean.class, boolean.class);
+            }
+            if (levelSetWeatherMethod != null) {
+                levelSetWeatherMethod.invoke(overworld, 12000, 0, false, false);
+            }
         } catch (Throwable ignored) {}
     }
 
