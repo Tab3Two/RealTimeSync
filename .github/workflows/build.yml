@@ -1,0 +1,61 @@
+name: Build NBK RealTimeSync Mod
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      minecraft_version:
+        description: 'Minecraft Version (VD: 26.2, 26.3)'
+        required: false
+        default: ''
+      fabric_version:
+        description: 'Fabric API Version (VD: 0.161.1+26.2)'
+        required: false
+        default: ''
+      loader_version:
+        description: 'Fabric Loader Version (VD: 0.19.5)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Setup Gradle 9.8.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.1'
+
+      - name: Build Mod JAR
+        run: |
+          ARGS=""
+          if [ -n "${{ github.event.inputs.minecraft_version }}" ]; then
+            ARGS="$ARGS -Pminecraft_version=${{ github.event.inputs.minecraft_version }}"
+          fi
+          if [ -n "${{ github.event.inputs.fabric_version }}" ]; then
+            ARGS="$ARGS -Pfabric_version=${{ github.event.inputs.fabric_version }}"
+          fi
+          if [ -n "${{ github.event.inputs.loader_version }}" ]; then
+            ARGS="$ARGS -Ploader_version=${{ github.event.inputs.loader_version }}"
+          fi
+          gradle build $ARGS --no-daemon
+
+      - name: Upload Built Mod JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: nbk-realtime-sync-jar
+          path: |
+            build/libs/nbk-realtime-sync-*.jar
+            !build/libs/*-sources.jar
+          if-no-files-found: error
