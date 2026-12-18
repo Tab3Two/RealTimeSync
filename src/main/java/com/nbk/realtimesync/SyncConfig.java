@@ -38,6 +38,7 @@ public class SyncConfig {
 
     public String scoreboardObjective = "nbk_rt";
     public boolean showActionbarHud = true;
+    public String hudMode = "bossbar";
 
     public void sanitize() {
         if (timezone == null || timezone.isBlank()) {
@@ -64,6 +65,16 @@ public class SyncConfig {
         }
         if (scoreboardObjective == null || scoreboardObjective.isBlank()) {
             scoreboardObjective = "nbk_rt";
+        }
+        if (hudMode == null) {
+            hudMode = "bossbar";
+        } else {
+            String norm = hudMode.trim().toLowerCase();
+            if (!norm.equals("bossbar") && !norm.equals("actionbar") && !norm.equals("chat") && !norm.equals("none")) {
+                hudMode = "bossbar";
+            } else {
+                hudMode = norm;
+            }
         }
     }
 

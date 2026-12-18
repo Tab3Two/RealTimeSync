@@ -29,6 +29,7 @@ public class NBKRealTimeSyncMod implements ModInitializer {
         EntitySleepEvents.ALLOW_RESETTING_TIME.register(player -> !controller.getConfig().syncSkyToRealtime);
 
         ServerLifecycleEvents.SERVER_STARTED.register(controller::onServerStarted);
+        ServerLifecycleEvents.SERVER_STOPPING.register(controller::onServerStopping);
         ServerTickEvents.END_SERVER_TICK.register(controller::onEndServerTick);
 
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
@@ -42,24 +43,34 @@ public class NBKRealTimeSyncMod implements ModInitializer {
         try {
             Field evField = EntitySleepEvents.class.getField("ALLOW_SLEEP_TIME");
             Object eventObj = evField.get(null);
-            if (eventObj == null) return;
+            if (eventObj == null) {
+                LOGGER.warn("[NBK RealTimeSync] EntitySleepEvents.ALLOW_SLEEP_TIME is null!");
+                return;
+            }
 
+            Class<?> listenerInterface = EntitySleepEvents.AllowSleepTime.class;
+            Method registerMethod = null;
             for (Method m : eventObj.getClass().getMethods()) {
                 if (m.getName().equals("register") && m.getParameterCount() == 1) {
-                    Class<?> listenerInterface = m.getParameterTypes()[0];
-                    if (listenerInterface.isInterface()) {
-                        Object proxy = Proxy.newProxyInstance(
-                                listenerInterface.getClassLoader(),
-                                new Class<?>[]{listenerInterface},
-                                new SleepTimeHandler(listenerInterface)
-                        );
-                        m.invoke(eventObj, proxy);
-                        return;
-                    }
+                    registerMethod = m;
+                    break;
                 }
             }
+            if (registerMethod == null) {
+                LOGGER.warn("[NBK RealTimeSync] Could not find Event.register(T) on ALLOW_SLEEP_TIME!");
+                return;
+            }
+
+            Object proxy = Proxy.newProxyInstance(
+                    listenerInterface.getClassLoader(),
+                    new Class<?>[]{listenerInterface},
+                    new SleepTimeHandler(listenerInterface)
+            );
+            registerMethod.invoke(eventObj, proxy);
+            LOGGER.info("[NBK RealTimeSync] Registered ALLOW_SLEEP_TIME hook ({}) successfully!",
+                    listenerInterface.getSimpleName());
         } catch (Throwable t) {
-            LOGGER.warn("[NBK RealTimeSync] Sleep time hook fallback: {}", t.getMessage());
+            LOGGER.error("[NBK RealTimeSync] Failed to register ALLOW_SLEEP_TIME hook: {}", t.getMessage(), t);
         }
     }
 
@@ -90,7 +101,13 @@ public class NBKRealTimeSyncMod implements ModInitializer {
                     if (shouldAllow) {
                         for (Object c : constants) {
                             String n = c.toString().toUpperCase();
-                            if (n.contains("SUCCESS") || n.contains("ALLOW") || n.contains("INTERRUPT")) {
+                            if (n.equals("SUCCESS") || n.equals("ALLOW")) {
+                                return c;
+                            }
+                        }
+                        for (Object c : constants) {
+                            String n = c.toString().toUpperCase();
+                            if (n.contains("SUCCESS") || n.contains("ALLOW")) {
                                 return c;
                             }
                         }

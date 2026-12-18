@@ -35,7 +35,8 @@ public final class VersionCompatBridge {
     private static Method clockGetInstanceMethod;
     private static Method clockInstanceTotalTicksMethod;
     private static Method clockSetTotalTicksMethod;
-    private static Method clockAddTicksMethod;
+    private static Method clockAddTicksIntMethod;
+    private static Method clockAddTicksLongMethod;
 
     private static Method serverSetWeatherMethod;
     private static Method levelSetWeatherMethod;
@@ -44,6 +45,7 @@ public final class VersionCompatBridge {
     private static Field entityTagsField;
 
     private static Method playerSendOverlayMethod;
+    private static Method playerSendSystemMsgMethod;
     private static Method playerDisplayClientMsgMethod;
 
     private static Predicate<CommandSourceStack> adminCheckPredicate;
@@ -58,7 +60,8 @@ public final class VersionCompatBridge {
         clockGetInstanceMethod = null;
         clockInstanceTotalTicksMethod = null;
         clockSetTotalTicksMethod = null;
-        clockAddTicksMethod = null;
+        clockAddTicksIntMethod = null;
+        clockAddTicksLongMethod = null;
 
         ServerLevel overworld = server.overworld();
 
@@ -103,7 +106,8 @@ public final class VersionCompatBridge {
             clockGetTotalTicksMethod = findMethod(cmClass, "getTotalTicks", Holder.class);
             clockGetInstanceMethod = findMethod(cmClass, "getInstance", Holder.class);
             clockSetTotalTicksMethod = findMethod(cmClass, "setTotalTicks", Holder.class, long.class);
-            clockAddTicksMethod = findMethod(cmClass, "addTicks", Holder.class, int.class);
+            clockAddTicksIntMethod = findMethod(cmClass, "addTicks", Holder.class, int.class);
+            clockAddTicksLongMethod = findMethod(cmClass, "addTicks", Holder.class, long.class);
 
             if (clockGetTotalTicksMethod == null && clockGetInstanceMethod != null && cachedOverworldClock != null) {
                 try {
@@ -127,10 +131,22 @@ public final class VersionCompatBridge {
         }
 
         playerSendOverlayMethod = findMethod(ServerPlayer.class, "sendOverlayMessage", Component.class);
+        playerSendSystemMsgMethod = findMethod(ServerPlayer.class, "sendSystemMessage", Component.class);
         playerDisplayClientMsgMethod = findMethod(ServerPlayer.class, "displayClientMessage", Component.class, boolean.class);
 
         initAdminPermissionCheck();
         initialized = true;
+
+        logger.info("[NBK RealTimeSync] Bridge diagnostics: clockHolder={}, clockMgr={}, getTotal={}, setTotal={}, addInt={}, addLong={}",
+                cachedOverworldClock != null,
+                cachedClockManager != null ? cachedClockManager.getClass().getSimpleName() : "null",
+                clockGetTotalTicksMethod != null || clockInstanceTotalTicksMethod != null,
+                clockSetTotalTicksMethod != null,
+                clockAddTicksIntMethod != null,
+                clockAddTicksLongMethod != null);
+        if (cachedOverworldClock == null || cachedClockManager == null || clockSetTotalTicksMethod == null) {
+            logger.warn("[NBK RealTimeSync] WARNING: WorldClock/ServerClockManager API incomplete — sky sync may not work on this MC build!");
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -233,11 +249,19 @@ public final class VersionCompatBridge {
 
     public static void addOverworldTicks(MinecraftServer server, int deltaTicks) {
         if (deltaTicks == 0) return;
-        if (cachedClockManager != null && cachedOverworldClock != null && clockAddTicksMethod != null) {
-            try {
-                clockAddTicksMethod.invoke(cachedClockManager, cachedOverworldClock, deltaTicks);
-                return;
-            } catch (Throwable ignored) {}
+        if (cachedClockManager != null && cachedOverworldClock != null) {
+            if (clockAddTicksIntMethod != null) {
+                try {
+                    clockAddTicksIntMethod.invoke(cachedClockManager, cachedOverworldClock, deltaTicks);
+                    return;
+                } catch (Throwable ignored) {}
+            }
+            if (clockAddTicksLongMethod != null) {
+                try {
+                    clockAddTicksLongMethod.invoke(cachedClockManager, cachedOverworldClock, (long) deltaTicks);
+                    return;
+                } catch (Throwable ignored) {}
+            }
         }
         long current = getOverworldTotalTicks(server);
         setOverworldTotalTicks(server, current + deltaTicks);
@@ -269,6 +293,19 @@ public final class VersionCompatBridge {
             }
             if (levelSetWeatherMethod != null) {
                 levelSetWeatherMethod.invoke(overworld, 12000, 0, false, false);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static void sendChat(ServerPlayer player, Component message) {
+        if (player == null || message == null) return;
+        try {
+            if (playerSendSystemMsgMethod != null) {
+                playerSendSystemMsgMethod.invoke(player, message);
+                return;
+            }
+            if (playerDisplayClientMsgMethod != null) {
+                playerDisplayClientMsgMethod.invoke(player, message, false);
             }
         } catch (Throwable ignored) {}
     }

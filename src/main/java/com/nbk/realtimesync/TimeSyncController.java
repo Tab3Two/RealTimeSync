@@ -3,8 +3,10 @@ package com.nbk.realtimesync;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.BossEvent;
 import org.slf4j.Logger;
 
 import java.time.ZonedDateTime;
@@ -45,7 +47,12 @@ public class TimeSyncController {
 
     // Smooth resync state (default 120 seconds = 2 minutes)
     private long resyncEndEpochMs = 0L;
+    private long resyncTotalMs = 0L;
     private double resyncAccumulator = 0.0;
+
+    // Temporary Bossbar HUD (Java + Bedrock compatible, never clashes with NBK_Core Actionbar)
+    private ServerBossEvent syncBossBar = null;
+    private int bossBarToastTicks = 0;
 
     // Housekeeping counters
     private int tickCounter = 0;
@@ -70,13 +77,21 @@ public class TimeSyncController {
 
     public void onServerStarted(MinecraftServer server) {
         VersionCompatBridge.initForServer(server, logger);
+        ensureBossBar();
+        hideBossBar();
         if (config.syncSkyToRealtime) {
             VersionCompatBridge.setAdvanceTimeRule(server, false);
             snapToRealTimeNow(server);
         }
         syncScoreboard(server, ZonedDateTime.now(config.resolveZoneId()));
-        logger.info("[NBK RealTimeSync] Started! Zone={}, Override={}m, Resync={}s, Threshold={}%",
-                config.timezone, config.overrideDurationMinutes, config.resyncSmoothSec, config.bedThresholdPercent);
+        logger.info("[NBK RealTimeSync] Started! Zone={}, Override={}m, Resync={}s, Threshold={}%, Hud={}",
+                config.timezone, config.overrideDurationMinutes, config.resyncSmoothSec, config.bedThresholdPercent, config.hudMode);
+    }
+
+    public void onServerStopping(MinecraftServer server) {
+        hideBossBar();
+        syncBossBar = null;
+        sleepConfirmTicks.clear();
     }
 
     public void onEndServerTick(MinecraftServer server) {
@@ -124,12 +139,24 @@ public class TimeSyncController {
         boolean thresholdMet = (totalEligible > 0) && (sleepPercent >= config.bedThresholdPercent);
 
         // Show gentle bed progress when someone is sleeping but hasn't hit threshold yet
-        if (mode != Mode.FAST_FORWARDING && rawSleepers > 0 && !thresholdMet && tickCounter % 10 == 0) {
-            if (config.showActionbarHud) {
-                int needed = (int) Math.ceil(totalEligible * (config.bedThresholdPercent / 100.0));
-                String msg = String.format("🛏 Đang nằm giường: %d/%d người (cần %d người · giữ yên %ds để tua)",
+        if (mode != Mode.FAST_FORWARDING && rawSleepers > 0 && !thresholdMet) {
+            if (tickCounter % 5 == 0) {
+                int needed = Math.max(1, (int) Math.ceil(totalEligible * (config.bedThresholdPercent / 100.0)));
+                float progress = Math.max(0.0f, Math.min(1.0f, (float) confirmedSleepers / needed));
+                String msg = String.format("🛏 Đang nằm giường: %d/%d người (cần %d · giữ yên %ds để tua)",
                         confirmedSleepers, totalEligible, needed, config.bedConfirmDelaySec);
-                broadcastActionBar(eligible, Component.literal(msg).withStyle(ChatFormatting.YELLOW));
+                showProgressHud(eligible, Component.literal(msg).withStyle(ChatFormatting.YELLOW),
+                        progress, BossEvent.BossBarColor.YELLOW);
+            }
+        } else if (mode != Mode.FAST_FORWARDING && mode != Mode.RESYNCING) {
+            // Auto-hide Bossbar when idle (after optional toast expires)
+            if (bossBarToastTicks > 0) {
+                bossBarToastTicks--;
+                if (bossBarToastTicks == 0) {
+                    hideBossBar();
+                }
+            } else {
+                hideBossBar();
             }
         }
 
@@ -160,9 +187,13 @@ public class TimeSyncController {
             if (Math.abs(diff) <= 30) {
                 VersionCompatBridge.setOverworldTotalTicks(server, curTotal + diff);
             } else {
-                // Keep day count continuous while aligning time-of-day
+                // Keep day count continuous (never rewind backwards across 06:00)
                 long baseDay = curTotal - curMod;
-                VersionCompatBridge.setOverworldTotalTicks(server, baseDay + targetDayTick);
+                long targetTotal = baseDay + targetDayTick;
+                if (targetTotal < curTotal - 12000L) {
+                    targetTotal += 24000L;
+                }
+                VersionCompatBridge.setOverworldTotalTicks(server, targetTotal);
             }
             lastSyncedRealtimeDayTick = targetDayTick;
         }
@@ -187,27 +218,40 @@ public class TimeSyncController {
 
         ffRemainingTicks = ffTotalDelta;
         ffAccumulator = 0.0;
+        bossBarToastTicks = 0;
         mode = Mode.FAST_FORWARDING;
 
-        if (config.showActionbarHud) {
-            String dir = ffTargetIsMorning ? "☀ Đang tua sang Ban Ngày..." : "🌙 Đang tua sang Ban Đêm...";
-            broadcastActionBar(eligible, Component.literal(dir).withStyle(ChatFormatting.AQUA));
-        }
+        String dir = ffTargetIsMorning ? "☀ Đang tua sang Ban Ngày..." : "🌙 Đang tua sang Ban Đêm...";
+        showProgressHud(eligible, Component.literal(dir).withStyle(ChatFormatting.AQUA),
+                0.0f, ffTargetIsMorning ? BossEvent.BossBarColor.YELLOW : BossEvent.BossBarColor.BLUE);
     }
 
     private void tickFastForward(MinecraftServer server, List<ServerPlayer> eligible,
                                  int confirmedSleepers, int totalEligible,
                                  double sleepPercent, boolean thresholdMet) {
+        double completedRatio = (ffTotalDelta > 0L)
+                ? (double) (ffTotalDelta - ffRemainingTicks) / ffTotalDelta
+                : 1.0;
+
         if (!thresholdMet) {
-            // Players got out of bed before completion -> cancel fast-forward cleanly
+            // If vanilla auto-woke players near dawn/dusk (>= 85% complete), finish cleanly & enter full OVERRIDE_HOLD!
+            if (completedRatio >= 0.85) {
+                if (ffRemainingTicks > 0L) {
+                    VersionCompatBridge.addOverworldTicks(server, (int) Math.min(Integer.MAX_VALUE, ffRemainingTicks));
+                    ffRemainingTicks = 0L;
+                }
+                finishFastForward(server, eligible);
+                return;
+            }
+
+            // Players genuinely got out of bed early -> cancel fast-forward cleanly
             if (overrideEndEpochMs > System.currentTimeMillis()) {
                 mode = Mode.OVERRIDE_HOLD;
             } else {
                 startSmoothResync(server, eligible, false);
             }
-            if (config.showActionbarHud) {
-                broadcastActionBar(eligible, Component.literal("🛏 Đã hủy tua nhanh do chưa đủ người nằm giường.").withStyle(ChatFormatting.GRAY));
-            }
+            showToastHud(eligible, Component.literal("🛏 Đã hủy tua nhanh do chưa đủ người nằm giường.").withStyle(ChatFormatting.GRAY),
+                    BossEvent.BossBarColor.WHITE, 60);
             return;
         }
 
@@ -232,41 +276,46 @@ public class TimeSyncController {
             ffRemainingTicks -= actual;
         }
 
-        if (config.showActionbarHud && tickCounter % 4 == 0) {
-            int pct = (int) Math.round(100.0 * (ffTotalDelta - ffRemainingTicks) / Math.max(1L, ffTotalDelta));
+        if (tickCounter % 4 == 0) {
+            float progress = Math.max(0.0f, Math.min(1.0f, (float) (ffTotalDelta - ffRemainingTicks) / Math.max(1L, ffTotalDelta)));
+            int pct = Math.min(100, Math.round(progress * 100.0f));
             String icon = ffTargetIsMorning ? "☀" : "🌙";
             String label = ffTargetIsMorning ? "Tua sang Sáng" : "Tua sang Đêm";
             String bar = String.format("%s %s: %d%% │ 🛏 %d/%d (tốc độ %.1fs)",
-                    icon, label, Math.min(100, pct), confirmedSleepers, totalEligible, durationSec);
-            broadcastActionBar(eligible, Component.literal(bar).withStyle(ChatFormatting.GOLD));
+                    icon, label, pct, confirmedSleepers, totalEligible, durationSec);
+            showProgressHud(eligible, Component.literal(bar).withStyle(ChatFormatting.GOLD),
+                    progress, ffTargetIsMorning ? BossEvent.BossBarColor.YELLOW : BossEvent.BossBarColor.BLUE);
         }
 
         if (ffRemainingTicks <= 0L) {
-            // Wake up sleeping players cleanly
-            for (ServerPlayer player : eligible) {
-                if (player.isSleeping()) {
-                    player.stopSleepInBed(false, true);
-                }
-            }
-            sleepConfirmTicks.clear();
+            finishFastForward(server, eligible);
+        }
+    }
 
-            if (ffTargetIsMorning && config.clearWeatherOnMorningSkip) {
-                VersionCompatBridge.clearWeather(server);
-            }
-
-            // Enter OVERRIDE_HOLD for configured minutes (default 60 minutes)
-            overrideEndEpochMs = System.currentTimeMillis() + (config.overrideDurationMinutes * 60_000L);
-            holdDriftAccumulator = 0.0;
-            warnedOneMinuteLeft = false;
-            mode = Mode.OVERRIDE_HOLD;
-
-            if (config.showActionbarHud) {
-                String done = ffTargetIsMorning
-                        ? String.format("☀ Trời đã sáng! Duy trì %d phút trước khi tua mượt về giờ thực UTC+7.", config.overrideDurationMinutes)
-                        : String.format("🌙 Trời đã tối! Duy trì %d phút trước khi tua mượt về giờ thực UTC+7.", config.overrideDurationMinutes);
-                broadcastActionBar(eligible, Component.literal(done).withStyle(ChatFormatting.GREEN));
+    private void finishFastForward(MinecraftServer server, List<ServerPlayer> eligible) {
+        // Wake up sleeping players cleanly
+        for (ServerPlayer player : eligible) {
+            if (player.isSleeping()) {
+                player.stopSleepInBed(false, true);
             }
         }
+        sleepConfirmTicks.clear();
+
+        if (ffTargetIsMorning && config.clearWeatherOnMorningSkip) {
+            VersionCompatBridge.clearWeather(server);
+        }
+
+        // Enter OVERRIDE_HOLD for full configured minutes (default 60 minutes)
+        overrideEndEpochMs = System.currentTimeMillis() + (config.overrideDurationMinutes * 60_000L);
+        holdDriftAccumulator = 0.0;
+        warnedOneMinuteLeft = false;
+        mode = Mode.OVERRIDE_HOLD;
+
+        String done = ffTargetIsMorning
+                ? String.format("☀ Trời đã sáng! Duy trì %d phút trước khi tua mượt về giờ thực UTC+7.", config.overrideDurationMinutes)
+                : String.format("🌙 Trời đã tối! Duy trì %d phút trước khi tua mượt về giờ thực UTC+7.", config.overrideDurationMinutes);
+        showToastHud(eligible, Component.literal(done).withStyle(ChatFormatting.GREEN),
+                BossEvent.BossBarColor.GREEN, 80);
     }
 
     private void tickOverrideHold(MinecraftServer server, List<ServerPlayer> eligible, ZonedDateTime now) {
@@ -283,11 +332,10 @@ public class TimeSyncController {
         // 1-minute warning before smooth 2-minute resync
         if (!warnedOneMinuteLeft && remMs <= 60_000L && remMs > 0L) {
             warnedOneMinuteLeft = true;
-            if (config.showActionbarHud) {
-                String warn = String.format("⏳ Còn 1 phút nữa bầu trời sẽ tự tua mượt (%ds) về đúng giờ thực %s!",
-                        config.resyncSmoothSec, config.timezone);
-                broadcastActionBar(eligible, Component.literal(warn).withStyle(ChatFormatting.YELLOW));
-            }
+            String warn = String.format("⏳ Còn 1 phút nữa bầu trời sẽ tự tua mượt (%ds) về đúng giờ thực %s!",
+                    config.resyncSmoothSec, config.timezone);
+            showToastHud(eligible, Component.literal(warn).withStyle(ChatFormatting.YELLOW),
+                    BossEvent.BossBarColor.YELLOW, 80);
         }
 
         if (remMs <= 0L) {
@@ -297,13 +345,16 @@ public class TimeSyncController {
 
     public void startSmoothResync(MinecraftServer server, List<ServerPlayer> eligible, boolean announce) {
         overrideEndEpochMs = 0L;
-        resyncEndEpochMs = System.currentTimeMillis() + (config.resyncSmoothSec * 1000L);
+        resyncTotalMs = Math.max(1000L, config.resyncSmoothSec * 1000L);
+        resyncEndEpochMs = System.currentTimeMillis() + resyncTotalMs;
         resyncAccumulator = 0.0;
+        bossBarToastTicks = 0;
         mode = Mode.RESYNCING;
 
-        if (announce && config.showActionbarHud && eligible != null) {
+        if (announce && eligible != null) {
             String msg = String.format("🕰 Đang tua mượt bầu trời về đúng giờ thực UTC+7 (trong %d giây)...", config.resyncSmoothSec);
-            broadcastActionBar(eligible, Component.literal(msg).withStyle(ChatFormatting.AQUA));
+            showProgressHud(eligible, Component.literal(msg).withStyle(ChatFormatting.AQUA),
+                    0.0f, BossEvent.BossBarColor.BLUE);
         }
     }
 
@@ -325,11 +376,10 @@ public class TimeSyncController {
             lastSyncedRealtimeDayTick = targetMod;
             mode = Mode.REALTIME_SYNC;
 
-            if (config.showActionbarHud) {
-                String synced = String.format("✦ Bầu trời đã đồng bộ chuẩn giờ thực %02d:%02d (%s)!",
-                        now.getHour(), now.getMinute(), config.timezone);
-                broadcastActionBar(eligible, Component.literal(synced).withStyle(ChatFormatting.GREEN));
-            }
+            String synced = String.format("✦ Bầu trời đã đồng bộ chuẩn giờ thực %02d:%02d (%s)!",
+                    now.getHour(), now.getMinute(), config.timezone);
+            showToastHud(eligible, Component.literal(synced).withStyle(ChatFormatting.GREEN),
+                    BossEvent.BossBarColor.GREEN, 80);
             return;
         }
 
@@ -346,11 +396,14 @@ public class TimeSyncController {
             }
         }
 
-        if (config.showActionbarHud && tickCounter % 20 == 0) {
+        if (tickCounter % 10 == 0) {
             long secLeft = Math.max(1L, (remMs + 999L) / 1000L);
+            float progress = Math.max(0.0f, Math.min(1.0f,
+                    1.0f - (float) remMs / Math.max(1L, resyncTotalMs)));
             String hud = String.format("🕰 Đang đồng bộ mượt về giờ thực %02d:%02d · Còn %ds",
                     now.getHour(), now.getMinute(), secLeft);
-            broadcastActionBar(eligible, Component.literal(hud).withStyle(ChatFormatting.AQUA));
+            showProgressHud(eligible, Component.literal(hud).withStyle(ChatFormatting.AQUA),
+                    progress, BossEvent.BossBarColor.BLUE);
         }
     }
 
@@ -360,11 +413,16 @@ public class TimeSyncController {
         long curTotal = VersionCompatBridge.getOverworldTotalTicks(server);
         long curMod = Math.floorMod(curTotal, 24000L);
         long baseDay = curTotal - curMod;
-        VersionCompatBridge.setOverworldTotalTicks(server, baseDay + targetMod);
+        long targetTotal = baseDay + targetMod;
+        if (targetTotal < curTotal - 12000L) {
+            targetTotal += 24000L;
+        }
+        VersionCompatBridge.setOverworldTotalTicks(server, targetTotal);
         lastSyncedRealtimeDayTick = targetMod;
         overrideEndEpochMs = 0L;
         resyncEndEpochMs = 0L;
         mode = Mode.REALTIME_SYNC;
+        hideBossBar();
     }
 
     public List<ServerPlayer> getEligibleOverworldPlayers(MinecraftServer server) {
@@ -419,6 +477,77 @@ public class TimeSyncController {
                 now.getYear(),
                 remSec
         );
+    }
+
+    private void ensureBossBar() {
+        if (syncBossBar == null) {
+            syncBossBar = new ServerBossEvent(
+                    Component.literal("NBK RealTimeSync"),
+                    BossEvent.BossBarColor.BLUE,
+                    BossEvent.BossBarOverlay.PROGRESS
+            );
+            syncBossBar.setVisible(false);
+        }
+    }
+
+    private void hideBossBar() {
+        if (syncBossBar != null) {
+            syncBossBar.removeAllPlayers();
+            syncBossBar.setVisible(false);
+        }
+        bossBarToastTicks = 0;
+    }
+
+    private void showProgressHud(List<ServerPlayer> players, Component msg, float progress, BossEvent.BossBarColor color) {
+        if (!config.showActionbarHud || "none".equals(config.hudMode) || players == null || players.isEmpty()) {
+            hideBossBar();
+            return;
+        }
+        switch (config.hudMode) {
+            case "actionbar" -> broadcastActionBar(players, msg);
+            case "chat" -> {
+                // Avoid spamming chat on continuous progress ticks
+            }
+            default -> updateBossBar(players, msg, progress, color);
+        }
+    }
+
+    private void showToastHud(List<ServerPlayer> players, Component msg, BossEvent.BossBarColor color, int durationTicks) {
+        if (!config.showActionbarHud || "none".equals(config.hudMode) || players == null || players.isEmpty()) {
+            hideBossBar();
+            return;
+        }
+        switch (config.hudMode) {
+            case "actionbar" -> broadcastActionBar(players, msg);
+            case "chat" -> {
+                for (ServerPlayer player : players) {
+                    VersionCompatBridge.sendChat(player, msg);
+                }
+            }
+            default -> {
+                updateBossBar(players, msg, 1.0f, color);
+                bossBarToastTicks = Math.max(20, durationTicks);
+            }
+        }
+    }
+
+    private void updateBossBar(List<ServerPlayer> players, Component msg, float progress, BossEvent.BossBarColor color) {
+        ensureBossBar();
+        syncBossBar.setName(msg);
+        syncBossBar.setColor(color);
+        syncBossBar.setProgress(Math.max(0.0f, Math.min(1.0f, progress)));
+        syncBossBar.setVisible(true);
+
+        Set<ServerPlayer> targetSet = new HashSet<>(players);
+        List<ServerPlayer> existing = new ArrayList<>(syncBossBar.getPlayers());
+        for (ServerPlayer p : existing) {
+            if (!targetSet.contains(p)) {
+                syncBossBar.removePlayer(p);
+            }
+        }
+        for (ServerPlayer p : players) {
+            syncBossBar.addPlayer(p);
+        }
     }
 
     private void broadcastActionBar(List<ServerPlayer> players, Component msg) {
