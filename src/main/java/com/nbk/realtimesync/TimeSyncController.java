@@ -99,8 +99,9 @@ public class TimeSyncController {
     }
 
     /**
-     * MC 26.2+ daytime bed rest handler: when a player clicks a bed in Overworld during daytime,
-     * register them as resting at that bed so 2-way Day -> Night fast-forward works seamlessly.
+     * MC 26.2+ daytime bed rest handler:
+     * - During OVERRIDE_HOLD (60m lock): NEVER accept fast-forward events; only save respawn point!
+     * - During daytime (< 12541): save respawn point & register daytime rest (without vanilla startSleeping kick-out).
      */
     public boolean tryStartDaytimeBedRest(ServerPlayer player, BlockPos bedPos) {
         if (!(player.level() instanceof ServerLevel sl)) return false;
@@ -108,17 +109,37 @@ public class TimeSyncController {
         if (sl != server.overworld() || isExcludedPlayer(player)) return false;
 
         long curMod = Math.floorMod(VersionCompatBridge.getOverworldTotalTicks(server), 24000L);
-        // Only intercept during daytime (< 12541); at night let vanilla bed sleep handle it normally!
+        // Only intercept during daytime (< 12541); at night let vanilla bed set respawn/sleep normally.
         if (curMod >= 12541L) return false;
 
+        // Always save respawn point at the bed
+        saveSpawnPoint(server, player, bedPos);
+
+        // 60-minute lock rule: during OVERRIDE_HOLD, bed only saves respawn point and ignores fast-forward!
+        if (mode == Mode.OVERRIDE_HOLD) {
+            long minsLeft = Math.max(1L, (getOverrideRemainingSeconds() + 59L) / 60L);
+            VersionCompatBridge.sendChat(player,
+                    Component.literal("🛏 Đã lưu điểm hồi sinh! (Đang duy trì thời gian còn ~" + minsLeft + " phút — giường tạm khóa tua nhanh).")
+                            .withStyle(ChatFormatting.AQUA));
+            return true;
+        }
+
         daytimeRestBeds.put(player.getUUID(), bedPos.immutable());
-        try {
-            player.startSleeping(bedPos);
-        } catch (Throwable ignored) {}
         VersionCompatBridge.sendChat(player,
-                Component.literal("🛏 Đang nghỉ ban ngày — đứng yên cạnh giường để tua sang Ban Đêm (đi xa hoặc giữ Shift để hủy).")
+                Component.literal("🛏 Đã lưu điểm hồi sinh & bắt đầu nghỉ ban ngày — đứng yên cạnh giường " + config.bedConfirmDelaySec + "s để tua sang Ban Đêm (đi xa hoặc giữ Shift để hủy).")
                         .withStyle(ChatFormatting.YELLOW));
         return true;
+    }
+
+    private void saveSpawnPoint(MinecraftServer server, ServerPlayer player, BlockPos pos) {
+        try {
+            String cmd = String.format("spawnpoint %s %d %d %d",
+                    player.getScoreboardName(), pos.getX(), pos.getY(), pos.getZ());
+            server.getCommands().performPrefixedCommand(
+                    server.createCommandSourceStack().withSuppressedOutput(),
+                    cmd
+            );
+        } catch (Throwable ignored) {}
     }
 
     private boolean isDaytimeResting(ServerPlayer player) {
@@ -181,8 +202,8 @@ public class TimeSyncController {
         double sleepPercent = (totalEligible > 0) ? (confirmedSleepers * 100.0 / totalEligible) : 0.0;
         boolean thresholdMet = (totalEligible > 0) && (sleepPercent >= config.bedThresholdPercent);
 
-        // Show gentle bed progress when someone is sleeping but hasn't hit threshold yet
-        if (mode != Mode.FAST_FORWARDING && rawSleepers > 0 && !thresholdMet) {
+        // Show gentle bed progress when someone is sleeping (NOT during 60m OVERRIDE_HOLD!)
+        if (mode != Mode.FAST_FORWARDING && mode != Mode.OVERRIDE_HOLD && rawSleepers > 0 && !thresholdMet) {
             if (tickCounter % 5 == 0) {
                 int needed = Math.max(1, (int) Math.ceil(totalEligible * (config.bedThresholdPercent / 100.0)));
                 float progress = Math.max(0.0f, Math.min(1.0f, (float) confirmedSleepers / needed));
@@ -203,8 +224,8 @@ public class TimeSyncController {
             }
         }
 
-        // 3. Trigger fast-forward from REALTIME_SYNC, OVERRIDE_HOLD, or RESYNCING
-        if (mode != Mode.FAST_FORWARDING && thresholdMet) {
+        // 3. Trigger fast-forward ONLY from REALTIME_SYNC or RESYNCING (NEVER during 60m OVERRIDE_HOLD!)
+        if (mode != Mode.FAST_FORWARDING && mode != Mode.OVERRIDE_HOLD && thresholdMet) {
             startBedFastForward(server, eligible);
         }
 
