@@ -482,6 +482,7 @@ public class TimeSyncController {
     private void ensureBossBar() {
         if (syncBossBar == null) {
             syncBossBar = new ServerBossEvent(
+                    UUID.randomUUID(),
                     Component.literal("NBK RealTimeSync"),
                     BossEvent.BossBarColor.BLUE,
                     BossEvent.BossBarOverlay.PROGRESS
