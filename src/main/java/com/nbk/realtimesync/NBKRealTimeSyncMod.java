@@ -5,7 +5,11 @@ import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.EntitySleepEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.level.block.BedBlock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,11 +24,22 @@ public class NBKRealTimeSyncMod implements ModInitializer {
         SyncConfig config = SyncConfig.load(LOGGER);
         controller = new TimeSyncController(config, LOGGER);
 
-        // MC 26.2+: InteractionResult is a sealed interface (not an enum), so register directly!
-        EntitySleepEvents.ALLOW_SLEEP_TIME.register((player, sleepingPos, vanillaResult) -> {
-            if (controller != null
-                    && controller.getConfig().syncSkyToRealtime
-                    && controller.getConfig().allowDaytimeBedSleep) {
+        // MC 26.2+: ALLOW_SLEEP_TIME was removed in favor of BedRule.
+        // Intercept daytime bed clicks directly via UseBlockCallback so 2-way Day <-> Night bed fast-forward works reliably!
+        UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
+            if (world.isClientSide() || hand != InteractionHand.MAIN_HAND || !(player instanceof ServerPlayer sp)) {
+                return InteractionResult.PASS;
+            }
+            if (controller == null
+                    || !controller.getConfig().syncSkyToRealtime
+                    || !controller.getConfig().allowDaytimeBedSleep
+                    || sp.isShiftKeyDown()) {
+                return InteractionResult.PASS;
+            }
+            if (!(world.getBlockState(hitResult.getBlockPos()).getBlock() instanceof BedBlock)) {
+                return InteractionResult.PASS;
+            }
+            if (controller.tryStartDaytimeBedRest(sp, hitResult.getBlockPos())) {
                 return InteractionResult.SUCCESS;
             }
             return InteractionResult.PASS;
@@ -40,6 +55,6 @@ public class NBKRealTimeSyncMod implements ModInitializer {
                 RealTimeCommands.register(dispatcher, controller, LOGGER)
         );
 
-        LOGGER.info("[NBK RealTimeSync] Initialized v1.0.2 (Zero-Mixin Server-Side Mod, Daytime Sleep Enabled)!");
+        LOGGER.info("[NBK RealTimeSync] Initialized v1.0.2 (Zero-Mixin MC 26.2+ Mod, Daytime Bed Rest Enabled)!");
     }
 }

@@ -1,12 +1,14 @@
 package com.nbk.realtimesync;
 
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.BossEvent;
+import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 
 import java.time.ZonedDateTime;
@@ -33,6 +35,7 @@ public class TimeSyncController {
 
     private Mode mode = Mode.REALTIME_SYNC;
     private final Map<UUID, Integer> sleepConfirmTicks = new HashMap<>();
+    private final Map<UUID, BlockPos> daytimeRestBeds = new HashMap<>();
 
     // Fast-forward state
     private long ffTotalDelta = 0L;
@@ -92,6 +95,45 @@ public class TimeSyncController {
         hideBossBar();
         syncBossBar = null;
         sleepConfirmTicks.clear();
+        daytimeRestBeds.clear();
+    }
+
+    /**
+     * MC 26.2+ daytime bed rest handler: when a player clicks a bed in Overworld during daytime,
+     * register them as resting at that bed so 2-way Day -> Night fast-forward works seamlessly.
+     */
+    public boolean tryStartDaytimeBedRest(ServerPlayer player, BlockPos bedPos) {
+        if (!(player.level() instanceof ServerLevel sl)) return false;
+        MinecraftServer server = sl.getServer();
+        if (sl != server.overworld() || isExcludedPlayer(player)) return false;
+
+        long curMod = Math.floorMod(VersionCompatBridge.getOverworldTotalTicks(server), 24000L);
+        // Only intercept during daytime (< 12541); at night let vanilla bed sleep handle it normally!
+        if (curMod >= 12541L) return false;
+
+        daytimeRestBeds.put(player.getUUID(), bedPos.immutable());
+        try {
+            player.startSleeping(bedPos);
+        } catch (Throwable ignored) {}
+        VersionCompatBridge.sendChat(player,
+                Component.literal("🛏 Đang nghỉ ban ngày — đứng yên cạnh giường để tua sang Ban Đêm (đi xa hoặc giữ Shift để hủy).")
+                        .withStyle(ChatFormatting.YELLOW));
+        return true;
+    }
+
+    private boolean isDaytimeResting(ServerPlayer player) {
+        BlockPos bedPos = daytimeRestBeds.get(player.getUUID());
+        if (bedPos == null) return false;
+        if (player.isShiftKeyDown()) {
+            daytimeRestBeds.remove(player.getUUID());
+            return false;
+        }
+        Vec3 center = Vec3.atCenterOf(bedPos);
+        if (player.position().distanceToSqr(center) > 9.0) {
+            daytimeRestBeds.remove(player.getUUID());
+            return false;
+        }
+        return true;
     }
 
     public void onEndServerTick(MinecraftServer server) {
@@ -121,7 +163,7 @@ public class TimeSyncController {
         for (ServerPlayer player : eligible) {
             UUID id = player.getUUID();
             eligibleIds.add(id);
-            if (player.isSleeping()) {
+            if (player.isSleeping() || isDaytimeResting(player)) {
                 rawSleepers++;
                 int held = sleepConfirmTicks.getOrDefault(id, 0) + 1;
                 sleepConfirmTicks.put(id, held);
@@ -133,6 +175,7 @@ public class TimeSyncController {
             }
         }
         sleepConfirmTicks.keySet().removeIf(id -> !eligibleIds.contains(id));
+        daytimeRestBeds.keySet().removeIf(id -> !eligibleIds.contains(id));
 
         int totalEligible = eligible.size();
         double sleepPercent = (totalEligible > 0) ? (confirmedSleepers * 100.0 / totalEligible) : 0.0;
@@ -300,6 +343,7 @@ public class TimeSyncController {
             }
         }
         sleepConfirmTicks.clear();
+        daytimeRestBeds.clear();
 
         if (ffTargetIsMorning && config.clearWeatherOnMorningSkip) {
             VersionCompatBridge.clearWeather(server);
