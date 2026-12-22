@@ -48,6 +48,12 @@ public class TimeSyncController {
     private double holdDriftAccumulator = 0.0;
     private boolean warnedOneMinuteLeft = false;
 
+    // Volatile Test/Debug mode (never overwrites saved config JSON!)
+    private boolean testMode = false;
+    private static final int TEST_OVERRIDE_SEC = 15;
+    private static final int TEST_RESYNC_SEC = 10;
+    private static final int TEST_BED_CONFIRM_SEC = 1;
+
     // Smooth resync state (default 120 seconds = 2 minutes)
     private long resyncEndEpochMs = 0L;
     private long resyncTotalMs = 0L;
@@ -76,6 +82,46 @@ public class TimeSyncController {
 
     public Mode getMode() {
         return mode;
+    }
+
+    public boolean isTestMode() {
+        return testMode;
+    }
+
+    public void setTestMode(boolean enabled) {
+        this.testMode = enabled;
+    }
+
+    public int getActiveOverrideDurationSec() {
+        return testMode ? TEST_OVERRIDE_SEC : (config.overrideDurationMinutes * 60);
+    }
+
+    public int getActiveResyncSec() {
+        return testMode ? TEST_RESYNC_SEC : config.resyncSmoothSec;
+    }
+
+    public int getActiveBedConfirmSec() {
+        return testMode ? TEST_BED_CONFIRM_SEC : config.bedConfirmDelaySec;
+    }
+
+    public void unlockOverrideHold(MinecraftServer server) {
+        if (mode == Mode.OVERRIDE_HOLD) {
+            overrideEndEpochMs = 0L;
+            mode = Mode.REALTIME_SYNC;
+            hideBossBar();
+        }
+    }
+
+    public void setTestSkyTick(MinecraftServer server, long dayTick) {
+        long curTotal = VersionCompatBridge.getOverworldTotalTicks(server);
+        long curMod = Math.floorMod(curTotal, 24000L);
+        long baseDay = curTotal - curMod;
+        long targetTotal = baseDay + Math.floorMod(dayTick, 24000L);
+        VersionCompatBridge.setOverworldTotalTicks(server, targetTotal);
+        overrideEndEpochMs = 0L;
+        resyncEndEpochMs = 0L;
+        mode = Mode.REALTIME_SYNC;
+        hideBossBar();
     }
 
     public void onServerStarted(MinecraftServer server) {
@@ -117,16 +163,25 @@ public class TimeSyncController {
 
         // 60-minute lock rule: during OVERRIDE_HOLD, bed only saves respawn point and ignores fast-forward!
         if (mode == Mode.OVERRIDE_HOLD) {
-            long minsLeft = Math.max(1L, (getOverrideRemainingSeconds() + 59L) / 60L);
+            long remSec = Math.max(1L, getOverrideRemainingSeconds());
+            String remLabel = (remSec >= 60L)
+                    ? ("~" + ((remSec + 59L) / 60L) + " phút")
+                    : (remSec + " giây");
             VersionCompatBridge.sendChat(player,
-                    Component.literal("🛏 Đã lưu điểm hồi sinh! (Đang duy trì thời gian còn ~" + minsLeft + " phút — giường tạm khóa tua nhanh).")
+                    Component.literal("🛏 Đã lưu điểm hồi sinh! (Đang duy trì thời gian còn " + remLabel + " — giường tạm khóa tua nhanh).")
                             .withStyle(ChatFormatting.AQUA));
             return true;
         }
 
+        // Seat player neatly onto the bed during daytime rest (prevents vanilla kick-out!)
         daytimeRestBeds.put(player.getUUID(), bedPos.immutable());
+        Vec3 bedTop = Vec3.atCenterOf(bedPos).add(0.0, 0.5625, 0.0);
+        if (player.position().distanceToSqr(bedTop) > 0.35) {
+            player.connection.teleport(bedTop.x, bedTop.y, bedTop.z, player.getYRot(), player.getXRot());
+        }
+        int confirmSec = getActiveBedConfirmSec();
         VersionCompatBridge.sendChat(player,
-                Component.literal("🛏 Đã lưu điểm hồi sinh & bắt đầu nghỉ ban ngày — đứng yên cạnh giường " + config.bedConfirmDelaySec + "s để tua sang Ban Đêm (đi xa hoặc giữ Shift để hủy).")
+                Component.literal("🛏 Đã lưu điểm hồi sinh & nằm nghỉ ban ngày — giữ yên " + confirmSec + "s để tua sang Ban Đêm (Shift hoặc bước đi để dậy).")
                         .withStyle(ChatFormatting.YELLOW));
         return true;
     }
@@ -179,7 +234,7 @@ public class TimeSyncController {
         Set<UUID> eligibleIds = new HashSet<>();
         int confirmedSleepers = 0;
         int rawSleepers = 0;
-        int confirmTicksNeeded = config.bedConfirmDelaySec * 20;
+        int confirmTicksNeeded = getActiveBedConfirmSec() * 20;
 
         for (ServerPlayer player : eligible) {
             UUID id = player.getUUID();
@@ -208,7 +263,7 @@ public class TimeSyncController {
                 int needed = Math.max(1, (int) Math.ceil(totalEligible * (config.bedThresholdPercent / 100.0)));
                 float progress = Math.max(0.0f, Math.min(1.0f, (float) confirmedSleepers / needed));
                 String msg = String.format("🛏 Đang nằm giường: %d/%d người (cần %d · giữ yên %ds để tua)",
-                        confirmedSleepers, totalEligible, needed, config.bedConfirmDelaySec);
+                        confirmedSleepers, totalEligible, needed, getActiveBedConfirmSec());
                 showProgressHud(eligible, Component.literal(msg).withStyle(ChatFormatting.YELLOW),
                         progress, BossEvent.BossBarColor.YELLOW);
             }
@@ -370,15 +425,17 @@ public class TimeSyncController {
             VersionCompatBridge.clearWeather(server);
         }
 
-        // Enter OVERRIDE_HOLD for full configured minutes (default 60 minutes)
-        overrideEndEpochMs = System.currentTimeMillis() + (config.overrideDurationMinutes * 60_000L);
+        // Enter OVERRIDE_HOLD for active duration (60m normal, 15s test mode)
+        int holdSec = getActiveOverrideDurationSec();
+        overrideEndEpochMs = System.currentTimeMillis() + (holdSec * 1000L);
         holdDriftAccumulator = 0.0;
         warnedOneMinuteLeft = false;
         mode = Mode.OVERRIDE_HOLD;
 
+        String holdLabel = testMode ? (holdSec + " giây [TEST]") : (config.overrideDurationMinutes + " phút");
         String done = ffTargetIsMorning
-                ? String.format("☀ Trời đã sáng! Duy trì %d phút trước khi tua mượt về giờ thực UTC+7.", config.overrideDurationMinutes)
-                : String.format("🌙 Trời đã tối! Duy trì %d phút trước khi tua mượt về giờ thực UTC+7.", config.overrideDurationMinutes);
+                ? String.format("☀ Trời đã sáng! Duy trì %s trước khi tua mượt về giờ thực UTC+7.", holdLabel)
+                : String.format("🌙 Trời đã tối! Duy trì %s trước khi tua mượt về giờ thực UTC+7.", holdLabel);
         showToastHud(eligible, Component.literal(done).withStyle(ChatFormatting.GREEN),
                 BossEvent.BossBarColor.GREEN, 80);
     }
@@ -394,11 +451,11 @@ public class TimeSyncController {
             VersionCompatBridge.addOverworldTicks(server, step);
         }
 
-        // 1-minute warning before smooth 2-minute resync
-        if (!warnedOneMinuteLeft && remMs <= 60_000L && remMs > 0L) {
+        // 1-minute warning before smooth resync (skip in short test mode)
+        if (!testMode && !warnedOneMinuteLeft && remMs <= 60_000L && remMs > 0L) {
             warnedOneMinuteLeft = true;
             String warn = String.format("⏳ Còn 1 phút nữa bầu trời sẽ tự tua mượt (%ds) về đúng giờ thực %s!",
-                    config.resyncSmoothSec, config.timezone);
+                    getActiveResyncSec(), config.timezone);
             showToastHud(eligible, Component.literal(warn).withStyle(ChatFormatting.YELLOW),
                     BossEvent.BossBarColor.YELLOW, 80);
         }
@@ -410,14 +467,15 @@ public class TimeSyncController {
 
     public void startSmoothResync(MinecraftServer server, List<ServerPlayer> eligible, boolean announce) {
         overrideEndEpochMs = 0L;
-        resyncTotalMs = Math.max(1000L, config.resyncSmoothSec * 1000L);
+        int rs = getActiveResyncSec();
+        resyncTotalMs = Math.max(1000L, rs * 1000L);
         resyncEndEpochMs = System.currentTimeMillis() + resyncTotalMs;
         resyncAccumulator = 0.0;
         bossBarToastTicks = 0;
         mode = Mode.RESYNCING;
 
         if (announce && eligible != null) {
-            String msg = String.format("🕰 Đang tua mượt bầu trời về đúng giờ thực UTC+7 (trong %d giây)...", config.resyncSmoothSec);
+            String msg = String.format("🕰 Đang tua mượt bầu trời về đúng giờ thực UTC+7 (trong %d giây)...", rs);
             showProgressHud(eligible, Component.literal(msg).withStyle(ChatFormatting.AQUA),
                     0.0f, BossEvent.BossBarColor.BLUE);
         }

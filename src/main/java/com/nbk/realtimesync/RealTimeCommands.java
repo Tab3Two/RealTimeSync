@@ -105,6 +105,42 @@ public final class RealTimeCommands {
                                             }
                                             return Command.SINGLE_SUCCESS;
                                         }))))
+                .then(Commands.literal("test")
+                        .then(Commands.literal("on").executes(ctx -> {
+                            controller.setTestMode(true);
+                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                    "[NBK RealTimeSync · TEST MODE] ĐÃ BẬT! Khóa=15s · Tua về thực=10s · Xác nhận giường=1s (không ghi đè config gốc).")
+                                    .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD), true);
+                            return Command.SINGLE_SUCCESS;
+                        }))
+                        .then(Commands.literal("off").executes(ctx -> {
+                            controller.setTestMode(false);
+                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                    "[NBK RealTimeSync · TEST MODE] ĐÃ TẮT! Trả lại cấu hình gốc (" + controller.getConfig().overrideDurationMinutes + "p / " + controller.getConfig().resyncSmoothSec + "s).")
+                                    .withStyle(ChatFormatting.GREEN), true);
+                            return Command.SINGLE_SUCCESS;
+                        }))
+                        .then(Commands.literal("unlock").executes(ctx -> {
+                            controller.unlockOverrideHold(ctx.getSource().getServer());
+                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                    "[NBK RealTimeSync] Đã mở khóa OVERRIDE_HOLD tức thì — có thể test nằm giường tiếp!")
+                                    .withStyle(ChatFormatting.AQUA), true);
+                            return Command.SINGLE_SUCCESS;
+                        }))
+                        .then(Commands.literal("day").executes(ctx -> {
+                            controller.setTestSkyTick(ctx.getSource().getServer(), 6000L);
+                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                    "[NBK RealTimeSync · TEST] Đã chuyển bầu trời sang Trưa (6000) & gỡ khóa!")
+                                    .withStyle(ChatFormatting.YELLOW), true);
+                            return Command.SINGLE_SUCCESS;
+                        }))
+                        .then(Commands.literal("night").executes(ctx -> {
+                            controller.setTestSkyTick(ctx.getSource().getServer(), 14000L);
+                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                    "[NBK RealTimeSync · TEST] Đã chuyển bầu trời sang Đêm (14000) & gỡ khóa!")
+                                    .withStyle(ChatFormatting.BLUE), true);
+                            return Command.SINGLE_SUCCESS;
+                        })))
         );
     }
 
@@ -124,16 +160,18 @@ public final class RealTimeCommands {
             extra = String.format(" (còn %ds)", controller.getResyncRemainingSeconds());
         }
 
+        String testBadge = controller.isTestMode() ? " [TEST MODE]" : "";
         String summary = String.format(
-                "━━━ NBK RealTimeSync (%s) ━━━\n"
+                "━━━ NBK RealTimeSync (%s)%s ━━━\n"
                         + "• Giờ thực: %02d:%02d:%02d (tick %d) │ Bầu trời: tick %d\n"
                         + "• Trạng thái: %s%s │ Người chơi thật: %d\n"
-                        + "• Cấu hình: Ngưỡng %d%% (%ds–%ds) │ Giữ %dp │ Tua về thực %ds",
-                cfg.timezone,
+                        + "• Cấu hình: Ngưỡng %d%% (%ds–%ds) │ Giữ %s │ Tua về thực %ds",
+                cfg.timezone, testBadge,
                 now.getHour(), now.getMinute(), now.getSecond(), rtTick, curTick,
                 controller.getMode().name(), extra, eligible,
                 cfg.bedThresholdPercent, cfg.fastForwardMinSec, cfg.fastForwardMaxSec,
-                cfg.overrideDurationMinutes, cfg.resyncSmoothSec
+                controller.isTestMode() ? (controller.getActiveOverrideDurationSec() + "s") : (cfg.overrideDurationMinutes + "p"),
+                controller.getActiveResyncSec()
         );
         source.sendSuccess(() -> Component.literal(summary).withStyle(ChatFormatting.AQUA), false);
         return Command.SINGLE_SUCCESS;
